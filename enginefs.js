@@ -25,6 +25,8 @@ var GuessFileIdx = require("./lib/guessFileIdx")
 
 var spoofedPeerId = require("./lib/spoofPeerId")
 
+var parseEncryption = require("./lib/encryption")
+
 var safeStatelessRegex = require('safe-stateless-regex')
 
 var IH_REGEX = /^[0-9A-Fa-f]{40}$/;
@@ -70,6 +72,10 @@ EngineFS.STREAM_TIMEOUT = 30*1000; // how long must a stream be unused to be con
 EngineFS.ENGINE_TIMEOUT = 60*1000;
 EngineFS.UNUSED_ENGINE_TIMEOUT = 10*60*1000; // same, for an engine that was requested but never streamed from
 
+// Protocol encryption (MSE/PE) of the connections to peers: "disabled", "enabled" (falls back to plaintext) or "required".
+// Used when neither the options given to create() nor getDefaults() have an `encryption`
+EngineFS.encryption = "disabled";
+
 var engines = { };
 
 // next 3 methods are overwritten in stremio-server/init.js
@@ -101,9 +107,18 @@ function createEngine(infoHash, options, cb)
 
         if (typeof(options) === "function") { cb = options; options = null; }
         cb = cb || function() { };
-        EngineFS.once("engine-ready:"+infoHash, function() { cb(null, engines[infoHash]) });
 
-        options = Object.assign(EngineFS.getDefaults(infoHash), options || { });
+        var defaults = EngineFS.getDefaults(infoHash);
+        // undefined and null mean "not set"
+        var requested = [(options || { }).encryption, defaults.encryption, EngineFS.encryption, "disabled"]
+            .find(function(x) { return x !== undefined && x !== null });
+        // checked here because the value may come from a request, and the engine throws on invalid ones
+        var encryption = parseEncryption(requested);
+        if (!encryption) return cb(httpError(400, "Invalid encryption option: must be disabled, enabled or required"));
+
+        options = Object.assign(defaults, options || { });
+        // it can't be changed once the engine exists, so keep reporting the one in use
+        options.encryption = engines[infoHash] ? engines[infoHash].options.encryption : encryption;
         options.path = options.path || EngineFS.getCachePath(infoHash);
 
         Emit(["engine-create", infoHash, options]);
@@ -113,7 +128,16 @@ function createEngine(infoHash, options, cb)
         options.id = spoofedPeerId()
 
         var isNew = !engines[infoHash];
-        var e = engines[infoHash] = engines[infoHash] || EngineFS.engine(torrent, options);
+        var e = engines[infoHash] || EngineFS.engine(torrent, options);
+
+        // engines without support for the option ignore it: don't go on in plaintext when encryption is required
+        if (isNew && options.encryption === "required" && e.swarm.encryption !== "required") {
+            e.destroy(function() { });
+            return cb(httpError(501, "Encryption is required, but EngineFS.engine does not support it"));
+        }
+
+        engines[infoHash] = e;
+        EngineFS.once("engine-ready:"+infoHash, function() { cb(null, engines[infoHash]) });
         e.swarm.resume(); // In case it's paused
 
         // needed for stats
@@ -372,8 +396,13 @@ function openPath(path, trackers, fileMustInclude, cb)
 // the desktop shell attaches to crash reports).
 function notFound(message)
 {
+    return httpError(404, message);
+}
+
+function httpError(statusCode, message)
+{
     var err = new Error(message);
-    err.statusCode = 404;
+    err.statusCode = statusCode;
     return err;
 }
 
@@ -397,7 +426,11 @@ router.all("/:infoHash/create", function(req, res) {
     var body = req.body || { }
     if (ih.match(IH_REGEX)) holdEngine(ih, res);
 
-    createEngine(ih, body, function() {
+    createEngine(ih, body, function(err) {
+        if (err) {
+            res.writeHead(err.statusCode || 500, jsonHead);
+            return res.end(JSON.stringify({ error: err.message }));
+        }
         res.writeHead(200, jsonHead);
         var engineStats = getStatistics(engines[ih])
         if (engineStats.files) {
@@ -454,14 +487,14 @@ router.all("/create", function(req, res) {
         } catch(e) { return onErr(e) }
 
         holdEngine(ih, res);
-        createEngine(ih, { torrent: parsed }, function(err, res) {
+        createEngine(ih, { torrent: parsed, encryption: req.body.encryption }, function(err, res) {
             if (err) onErr(err)
             else onSuccess(res)
         })
     }
 
     function onErr(err) {
-        res.writeHead(500)
+        res.writeHead((err && err.statusCode) || 500)
         res.end()
         console.error(err)
     }
@@ -656,6 +689,7 @@ function getStatistics(e, idx)
            return { 
               requests: wire.requests.length, address: wire.peerAddress,
               amInterested: wire.amInterested, isSeeder: wire.isSeeder,
+              encrypted: wire.encrypted,
               downSpeed:  wire.downloadSpeed(), upSpeed: wire.uploadSpeed()
            } 
         }),

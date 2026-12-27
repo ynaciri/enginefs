@@ -49,3 +49,25 @@ enginefs.on("request", function(hash) {
 // Stream Wizard Of Oz
 // vlc http://localhost:10000/24c8802e2624e17d46cd555f364debd949f2c81e/0
 ```
+
+# Encryption
+
+Connections to peers can use the standard BitTorrent protocol encryption (MSE/PE):
+
+* `"disabled"` (or `false`, the default): plaintext only
+* `"enabled"` (or `true`): tries encryption first, falls back to plaintext
+* `"required"`: encrypted connections only
+
+```javascript
+// Default for all engines, including those created by opening a stream URL
+enginefs.encryption = "enabled";
+
+// For a single engine; getDefaults() can return it as well
+enginefs.create(hash, { encryption: "required" });
+```
+
+Over HTTP, `/:infoHash/create` and `/create` accept `encryption` in their body. Invalid values get a 400.
+
+The mode is set when an engine is created: asking for another one while the engine exists has no effect. `opts.encryption` in the stats is the mode in use, and `wires[].encrypted` tells which connections are encrypted.
+
+This needs a `torrent-stream` with support for the `encryption` option. Others ignore `"enabled"`, while `"required"` fails (501 over HTTP) instead of using plaintext.

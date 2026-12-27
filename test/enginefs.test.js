@@ -52,7 +52,9 @@ EngineFS.STREAM_TIMEOUT = EngineFS.ENGINE_TIMEOUT = 10;
 EngineFS.getDefaults = function() { return { } }; // no peer search: nothing goes to the network
 EngineFS.engine = function(torrent, options) {
     var ih = /btih:([^&]+)/.exec(torrent)[1];
-    return fakeEngine(ih, nextFiles.files, nextFiles.opts);
+    var e = fakeEngine(ih, nextFiles.files, nextFiles.opts);
+    if (!(nextFiles.opts || {}).noEncryption) e.swarm.encryption = options.encryption;
+    return e;
 };
 
 function hash(c) { return new Array(41).join(c) }
@@ -221,6 +223,89 @@ test("guessFileIdx ignores files that only end like a media extension", function
         { path: "sample_mp4", length: 3000 }
     ];
     assert.strictEqual(guessFileIdx(files, {}), 1);
+});
+
+function post(base, path, body)
+{
+    return fetch(base + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+}
+
+test("encryption: options win over getDefaults, which win over EngineFS.encryption", function() {
+    var files = [{ name: "movie.mkv", length: 100 }];
+    var getDefaults = EngineFS.getDefaults;
+    var createWith = function(ih, options) {
+        nextFiles = { files: files };
+        return new Promise(function(resolve, reject) {
+            EngineFS.create(ih, options, function(err, e) { if (err) reject(err); else resolve(e.swarm.encryption) });
+        });
+    };
+    return removeAll()
+        .then(function() { return createWith(hash("a"), { }) })
+        .then(function(mode) {
+            assert.strictEqual(mode, "disabled");
+            EngineFS.encryption = "enabled";
+            return createWith(hash("b"), { encryption: undefined });
+        })
+        .then(function(mode) {
+            assert.strictEqual(mode, "enabled");
+            EngineFS.getDefaults = function() { return { encryption: "required" } };
+            return createWith(hash("c"), { });
+        })
+        .then(function(mode) {
+            assert.strictEqual(mode, "required");
+            return createWith(hash("d"), { encryption: false });
+        })
+        .then(function(mode) { assert.strictEqual(mode, "disabled") })
+        .finally(function() {
+            EngineFS.encryption = "disabled";
+            EngineFS.getDefaults = getDefaults;
+        });
+});
+
+test("encryption can be set over HTTP, and stays the same while the engine exists", function() {
+    var ih = hash("a");
+    nextFiles = { files: [{ name: "movie.mkv", length: 100 }] };
+    return removeAll().then(function() {
+        return withServer(function(base) {
+            return post(base, "/" + ih + "/create", { encryption: "required" }).then(function(res) {
+                assert.strictEqual(res.status, 200);
+                return res.json();
+            }).then(function(stats) {
+                assert.strictEqual(stats.opts.encryption, "required");
+                return post(base, "/" + ih + "/create", { encryption: "disabled" });
+            }).then(function(res) { return res.json() }).then(function(stats) {
+                assert.strictEqual(stats.opts.encryption, "required", "stats report the mode in use");
+            });
+        });
+    });
+});
+
+test("an invalid encryption gets 400 and creates no engine", function() {
+    var ih = hash("b");
+    return removeAll().then(function() {
+        return withServer(function(base) {
+            return post(base, "/" + ih + "/create", { encryption: "sometimes" }).then(function(res) {
+                assert.strictEqual(res.status, 400);
+                assert.strictEqual(EngineFS.exists(ih), false);
+            });
+        });
+    });
+});
+
+test("required encryption fails with an engine that does not support it", function() {
+    var ih = hash("c");
+    nextFiles = { files: [{ name: "movie.mkv", length: 100 }], opts: { noEncryption: true } };
+    return removeAll().then(function() {
+        return withServer(function(base) {
+            return post(base, "/" + ih + "/create", { encryption: "required" }).then(function(res) {
+                assert.strictEqual(res.status, 501);
+                assert.strictEqual(EngineFS.exists(ih), false);
+                return post(base, "/" + ih + "/create", { encryption: "enabled" });
+            }).then(function(res) {
+                assert.strictEqual(res.status, 200);
+            });
+        });
+    });
 });
 
 test.after(removeAll);
